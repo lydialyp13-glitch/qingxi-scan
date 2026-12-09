@@ -83,6 +83,7 @@ details li{margin:4px 0}
 .camTop .x{width:44px;height:44px;border-radius:22px;border:0;background:rgba(255,255,255,.12);color:#fff;font-size:20px;flex:none;cursor:pointer}
 .chips{display:flex;flex-wrap:wrap;flex:1;margin:0 0 0 8px}
 .chip{font-size:13px;padding:3px 9px;border-radius:999px;margin:2px 4px 2px 0;background:rgba(255,255,255,.12);color:#cfe3db;white-space:nowrap}
+.chip:empty{display:none}
 .chip.ok{background:rgba(98,168,146,.35);color:#E8FFF6}
 .chip.bad{background:rgba(242,183,5,.9);color:#2a2000}
 #camStage{position:relative;flex:1;overflow:hidden;touch-action:none}
@@ -100,8 +101,8 @@ details li{margin:4px 0}
 #shutter{width:76px;height:76px;border-radius:50%;border:5px solid #fff;background:var(--cel);cursor:pointer;-webkit-tap-highlight-color:transparent}
 #shutter:active{-webkit-transform:scale(.94);transform:scale(.94)}
 #shutter.auto{background:var(--hand)}
-#camSet{width:56px;height:56px;border-radius:28px;border:0;background:rgba(255,255,255,.12);color:#fff;font-size:14px;font-weight:600;cursor:pointer}
-.drawer{background:#0f1a17;border-radius:14px;padding:6px 12px;margin-top:8px;max-height:46vh;overflow-y:auto}
+#camSet{width:60px;height:60px;border-radius:30px;border:2px solid rgba(255,255,255,.75);background:rgba(255,255,255,.18);color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+.drawer{background:#0f1a17;border-radius:14px;padding:6px 12px;margin-top:8px;max-height:36vh;overflow-y:auto}
 .drawer .sl span{color:#dfeee8}
 .drawer .tog{color:#dfeee8}
 .drawer select{background:#1a2925;color:#fff;border-color:#2c4a40}
@@ -237,7 +238,7 @@ details li{margin:4px 0}
 <div id="cam" class="cam hide" aria-label="相機">
  <div class="camTop">
   <button class="x" id="camClose" type="button" aria-label="關閉相機">✕</button>
-  <div class="chips"><span class="chip" id="chSharp">清晰</span><span class="chip" id="chSteady">穩定</span><span class="chip" id="chLight">光線</span><span class="chip" id="chGlare">反光</span><span class="chip" id="chLevel">水平</span></div>
+  <div class="chips"><span class="chip" id="chSharp">清晰</span><span class="chip" id="chSteady">穩定</span><span class="chip" id="chLight">光線</span><span class="chip" id="chGlare">反光</span><span class="chip" id="chLevel">水平</span><span class="chip" id="chRes"></span></div>
  </div>
  <div id="camStage"><video id="vid" playsinline muted autoplay></video><canvas id="camOv"></canvas><div id="flash"></div><div id="camMsg"></div></div>
  <div class="camBottom">
@@ -604,6 +605,140 @@ function makeSample(big,opt){opt=opt||{};var W=big?4284:2400,H=big?5712:3200,k=W
   rg.addColorStop(0,'rgba(255,255,255,'+ga+')');rg.addColorStop(.5,'rgba(255,255,255,'+(ga*.6)+')');rg.addColorStop(1,'rgba(255,255,255,0)');x.fillStyle=rg;x.fillRect(0,0,W,H);x.restore();
   rel(tex);return {canvas:c,page:pg,map:map,k:k};}
 
+/* ---------- 紙張偵測：邊緣直線法 ----------
+   在縮小的亮度與彩度圖上找「階梯式」邊界（一側亮、一側暗；細線與文字不算），
+   每一邊用 RANSAC 擬合候選直線，再組合成四邊形，以四邊的邊界連續程度與面積評分。
+   有取景框時，以框線位置為參考，只在框線附近找。 */
+function edgeField(pc){
+  var s=Math.min(1,480/Math.max(pc.width,pc.height)),w=Math.max(16,Math.round(pc.width*s)),h=Math.max(16,Math.round(pc.height*s));
+  var c=mk(w,h),x=c.getContext('2d');x.drawImage(pc,0,0,w,h);var d=x.getImageData(0,0,w,h).data;rel(c);
+  var L=new Uint8Array(w*h),S=new Uint8Array(w*h),i;
+  for(i=0;i<w*h;i++){var r=d[i*4],g=d[i*4+1],b=d[i*4+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b);L[i]=(r*77+g*150+b*29)>>8;S[i]=Math.min(255,(mx-mn)*1.5);}
+  var B=new Uint8Array(L);boxBlurU8(B,w,h,4);var I=new Uint8Array(w*h);for(i=0;i<w*h;i++)I[i]=(B[i]-L[i]>16)?1:0;
+  boxBlurU8(L,w,h,1);boxBlurU8(S,w,h,1);
+  return {w:w,h:h,L:L,S:S,I:I};}
+/* 在 (x,y) 沿方向 (nx,ny) 的階梯強度：前方 1..R 平均 − 後方 1..R 平均 */
+function efStep(F,x,y,nx,ny,R){var w=F.w,h=F.h,a=0,b=0,c=0,e=0,n=0;
+  for(var k=1;k<=R;k++){var xa=Math.round(x+nx*k),ya=Math.round(y+ny*k),xb=Math.round(x-nx*k),yb=Math.round(y-ny*k);
+    if(xa<0||ya<0||xa>=w||ya>=h||xb<0||yb<0||xb>=w||yb>=h)continue;var ia=ya*w+xa,ib=yb*w+xb;a+=F.L[ia];b+=F.L[ib];c+=F.S[ia];e+=F.S[ib];n++;}
+  if(!n)return {l:0,s:0};return {l:(a-b)/n,s:(c-e)/n};}
+/* 一個邊的候選點：side 0上 1右 2下 3左；沿掃描方向找階梯峰值 */
+function efPoints(F,side,band){var w=F.w,h=F.h,R=4,pts=[],horiz=(side===1||side===3);
+  var n1=horiz?h:w,lo=Math.max(R+1,Math.floor(band[0])),hi=Math.min((horiz?w:h)-R-2,Math.ceil(band[1]));if(hi-lo<3)return pts;
+  var m0=Math.floor(band[2]),m1=Math.ceil(band[3]);
+  for(var t=Math.max(1,m0);t<Math.min(n1-1,m1);t+=1){
+    var prof=[],k,p;
+    for(p=lo;p<=hi;p++){var x=horiz?p:t,y=horiz?t:p,v=efStep(F,x,y,horiz?1:0,horiz?0:1,R);prof.push(v);}
+    var cand=[];
+    for(k=1;k<prof.length-1;k++){
+      for(var ch=0;ch<2;ch++){var f=ch?'s':'l',a=Math.abs(prof[k][f]);if(a<(ch?14:10))continue;
+        if(a>=Math.abs(prof[k-1][f])&&a>Math.abs(prof[k+1][f]))cand.push({p:lo+k,v:a*(ch?0.8:1),sg:(prof[k][f]>0?1:-1)*(ch?2:1)});}}
+    cand.sort(function(A,B){return B.v-A.v;});
+    for(k=0;k<cand.length&&k<3;k++){var q=cand[k];pts.push(horiz?{x:q.p,y:t,v:q.v,sg:q.sg}:{x:t,y:q.p,v:q.v,sg:q.sg});}}
+  return pts;}
+/* 擬合直線：橫邊 y=a·x+b，直邊 x=a·y+b */
+function efLines(pts,horiz,maxN,span){var out=[],rest=pts.slice(),it,i;
+  function u(p){return horiz?p.y:p.x;}function v(p){return horiz?p.x:p.y;}
+  for(var li=0;li<maxN&&rest.length>12;li++){
+    var best=null,bs=0,n=rest.length,seed=li*7919+n;
+    for(it=0;it<300;it++){seed=(seed*1103515245+12345)&0x7fffffff;var A=rest[seed%n];seed=(seed*1103515245+12345)&0x7fffffff;var B=rest[seed%n];
+      if(A===B||A.sg!==B.sg)continue;var dv=v(B)-v(A);if(Math.abs(dv)<span*.08)continue;var a=(u(B)-u(A))/dv;if(Math.abs(a)>.5)continue;var b=u(A)-a*v(A);
+      var sc=0,lastV={};for(i=0;i<n;i++){var P=rest[i];if(P.sg!==A.sg)continue;if(Math.abs(a*v(P)+b-u(P))<=1.5){var key=v(P)|0;if(!lastV[key]){lastV[key]=1;sc+=Math.min(P.v,60);}}}
+      if(sc>bs){bs=sc;best={a:a,b:b,sg:A.sg};}}
+    if(!best)break;
+    for(var rf=0;rf<2;rf++){var sx=0,sy=0,sxx=0,sxy=0,m=0;for(i=0;i<rest.length;i++){var Q=rest[i];if(Q.sg!==best.sg)continue;if(Math.abs(best.a*v(Q)+best.b-u(Q))<=2){sx+=v(Q);sy+=u(Q);sxx+=v(Q)*v(Q);sxy+=v(Q)*u(Q);m++;}}
+      var den=m*sxx-sx*sx;if(m<8||!den)break;var a2=(m*sxy-sx*sy)/den;if(Math.abs(a2)>.55)break;best.a=a2;best.b=(sy-a2*sx)/m;}
+    best.score=bs/(span*45);out.push(best);
+    var keep=[];for(i=0;i<rest.length;i++){var Z=rest[i];if(!(Z.sg===best.sg&&Math.abs(best.a*v(Z)+best.b-u(Z))<=3))keep.push(Z);}rest=keep;}
+  return out;}
+function efCross(H,V){/* y=Ha x+Hb ; x=Va y+Vb */var den=1-H.a*V.a;if(Math.abs(den)<1e-6)return null;var y=(H.a*V.b+H.b)/den;return {x:V.a*y+V.b,y:y};}
+/* 邊 a→b 的階梯連續程度（0..1）：沿線取樣，看內外是否有一致方向的亮度或彩度落差 */
+function efSupport(F,a,b,cen){var dx=b.x-a.x,dy=b.y-a.y,len=Math.sqrt(dx*dx+dy*dy);if(len<8)return 0;var nx=-dy/len,ny=dx/len;
+  var mx=(a.x+b.x)/2,my=(a.y+b.y)/2;if((cen.x-mx)*nx+(cen.y-my)*ny<0){nx=-nx;ny=-ny;}
+  var N=48,pl=0,ml=0,ps=0,ms=0,cnt=0,inb=0,ink=0,inkN=0,inkI=0;
+  for(var k=0;k<N;k++){var t=(k+.5)/N,x=a.x+dx*t,y=a.y+dy*t;if(x<2||y<2||x>F.w-3||y>F.h-3)continue;inb++;
+    var best={l:0,s:0};for(var o=-1;o<=1;o++){var st=efStep(F,x+nx*o,y+ny*o,nx,ny,4);if(Math.abs(st.l)>Math.abs(best.l))best.l=st.l;if(Math.abs(st.s)>Math.abs(best.s))best.s=st.s;}
+    var far=efFar(F,x,y,nx,ny);
+    for(var kk=5;kk<=26;kk+=3){var ox=Math.round(x-nx*kk),oy=Math.round(y-ny*kk),ix=Math.round(x+nx*kk),iy=Math.round(y+ny*kk);if(ox>=0&&oy>=0&&ox<F.w&&oy<F.h){ink+=F.I[oy*F.w+ox];inkN++;}if(ix>=0&&iy>=0&&ix<F.w&&iy<F.h){inkI+=F.I[iy*F.w+ix];}}
+    if(best.l>7&&far.l>5)pl++;else if(best.l<-7&&far.l<-5)ml++;if(best.s>10&&far.s>7)ps++;else if(best.s<-10&&far.s<-7)ms++;cnt++;}
+  if(inb<N*.3)return -1;/* 大半在畫面外：交給畫面邊界處理 */
+  if(!cnt)return 0;var sup=Math.max(pl,ml,ps,ms)/cnt;
+  /* 線外側也有文字筆畫（摺痕、表格線、書頁中間）→ 降分 */
+  if(inkN&&EP.ink){var od=ink/inkN,id=inkI/inkN;if(od>.03&&od>.5*id)sup*=Math.max(.35,1-od*6);}
+  return sup;}
+/* 遠處對比：線內側 5..16 與外側 5..16 的平均差；摺痕、表格線兩側都是紙，差異很小 */
+function efFar(F,x,y,nx,ny){var w=F.w,h=F.h,a=0,b=0,c=0,e=0,na=0,nb=0;
+  for(var k=5;k<=16;k+=1){var xa=Math.round(x+nx*k),ya=Math.round(y+ny*k),xb=Math.round(x-nx*k),yb=Math.round(y-ny*k);
+    if(xa>=0&&ya>=0&&xa<w&&ya<h){var ia=ya*w+xa;a+=F.L[ia];c+=F.S[ia];na++;}
+    if(xb>=0&&yb>=0&&xb<w&&yb<h){var ib=yb*w+xb;b+=F.L[ib];e+=F.S[ib];nb++;}}
+  if(!na||nb<3)return {l:0,s:0};return {l:a/na-b/nb,s:c/na-e/nb};}
+var EP={bi:9,bhi:.65,blo:.4,me:0,aw:1.5,ink:1};function efSet(o){for(var k in o)EP[k]=o[k];}
+var efDbg=null;function efDebug(on){efDbg=on?[]:null;}function efDebugGet(){return efDbg;}
+function detectDoc(pc,prior){if(efDbg)efDbg.length=0;
+  var F=edgeField(pc),w=F.w,h=F.h,i,j,k,l;
+  var P=prior&&prior.length===4?prior.map(function(p){return {x:p.x*w,y:p.y*h};}):null;
+  var bx0,bx1,by0,by1;
+  if(P){bx0=Math.min(P[0].x,P[3].x);bx1=Math.max(P[1].x,P[2].x);by0=Math.min(P[0].y,P[1].y);by1=Math.max(P[2].y,P[3].y);}
+  var W=P?bx1-bx0:w,H=P?by1-by0:h;
+  /* 搜尋帶：[掃描方向起,迄, 沿線方向起,迄] */
+  var bands=P?[
+    [by0-.14*h,by0+.18*H,bx0+.05*W,bx1-.05*W],[bx1-.18*W,bx1+.14*w,by0+.05*H,by1-.05*H],
+    [by1-.18*H,by1+.14*h,bx0+.05*W,bx1-.05*W],[bx0-.14*w,bx0+.18*W,by0+.05*H,by1-.05*H]]:[
+    [0,.5*h,.04*w,.96*w],[.5*w,w,.04*h,.96*h],[.5*h,h,.04*w,.96*w],[0,.5*w,.04*h,.96*h]];
+  var lines=[];
+  for(k=0;k<4;k++){var horiz=(k===1||k===3),pts=efPoints(F,k,bands[k]),span=bands[k][3]-bands[k][2];
+    var ls=efLines(pts,!horiz,4,span);
+    /* 畫面邊界本身也是候選（紙張超出畫面時） */
+    var bord=k===0?{a:0,b:0}:k===1?{a:0,b:w-1}:k===2?{a:0,b:h-1}:{a:0,b:0};bord.score=.15;bord.border=1;ls.push(bord);
+    lines.push(ls);}
+  /* 紙張的代表亮度、彩度：取中央區域亮度前 30% 的像素 */
+  var cx0=P?bx0+.25*W:.25*w,cx1=P?bx1-.25*W:.75*w,cy0=P?by0+.25*H:.25*h,cy1=P?by1-.25*H:.75*h,hist=new Uint32Array(256),hs=0,ss=0,sn=0,xx,yy;
+  for(yy=Math.max(0,cy0|0);yy<Math.min(h,cy1);yy+=2)for(xx=Math.max(0,cx0|0);xx<Math.min(w,cx1);xx+=2){hist[F.L[yy*w+xx]]++;hs++;}
+  var acc=0,paperL=200;for(i=255;i>=0;i--){acc+=hist[i];if(acc>=hs*.3){paperL=i;break;}}
+  for(yy=Math.max(0,cy0|0);yy<Math.min(h,cy1);yy+=2)for(xx=Math.max(0,cx0|0);xx<Math.min(w,cx1);xx+=2){var ii=yy*w+xx;if(F.L[ii]>=paperL-10){ss+=F.S[ii];sn++;}}
+  var paperS=sn?ss/sn:20;
+  /* 紙張延伸到畫面外時：靠邊那一條內側若看起來是紙，就給較高分 */
+  function borderSup(a,b){var n=0,ink=0,vert=Math.abs(a.x-b.x)<Math.abs(a.y-b.y);
+    for(var t=.04;t<.97;t+=.03){var x=a.x+(b.x-a.x)*t,y=a.y+(b.y-a.y)*t;
+      for(var dd=3;dd<=30;dd+=3){var px=Math.round(vert?(x<w/2?dd:w-1-dd):x),py=Math.round(vert?y:(y<h/2?dd:h-1-dd));if(px<0||py<0||px>=w||py>=h)continue;n++;ink+=F.I[py*w+px];}}
+    var den=n?ink/n:0;return den>EP.bi?EP.bhi:EP.blo;}
+  var best=null,bestS=-1,area0=w*h;
+  for(i=0;i<lines[0].length;i++)for(j=0;j<lines[1].length;j++)for(k=0;k<lines[2].length;k++)for(l=0;l<lines[3].length;l++){
+    var T=lines[0][i],R=lines[1][j],B=lines[2][k],Lf=lines[3][l];
+    var q=[efCross(T,Lf),efCross(T,R),efCross(B,R),efCross(B,Lf)];if(!q[0]||!q[1]||!q[2]||!q[3])continue;
+    var ok=true;for(var m=0;m<4;m++){if(q[m].x<-.06*w||q[m].x>1.06*w||q[m].y<-.06*h||q[m].y>1.06*h){ok=false;break;}}if(!ok)continue;
+    var nq=q.map(function(p){return {x:p.x/w,y:p.y/h};});if(!convex(nq))continue;var ar=quadArea(nq);if(ar<.12)continue;
+    if(P&&ar<.6*quadArea(prior))continue;
+    /* 對邊長度比例不可太懸殊（避免抓到斜切的書頁中間） */
+    var t1=dist(q[0],q[1]),t2=dist(q[3],q[2]),s1=dist(q[0],q[3]),s2=dist(q[1],q[2]);if(Math.min(t1,t2)/Math.max(t1,t2)<.55||Math.min(s1,s2)/Math.max(s1,s2)<.55)continue;
+    var cen={x:(q[0].x+q[1].x+q[2].x+q[3].x)/4,y:(q[0].y+q[1].y+q[2].y+q[3].y)/4},sup=[],sides=[[q[0],q[1],T],[q[1],q[2],R],[q[2],q[3],B],[q[3],q[0],Lf]],bad=false,nb=0;
+    for(m=0;m<4;m++){var sd=sides[m],sv;if(sd[2].border){sv=borderSup(sd[0],sd[1]);nb++;}else{sv=efSupport(F,sd[0],sd[1],cen);if(sv<0){sv=borderSup(sd[0],sd[1]);nb++;}}sup.push(sv);}
+    if(nb>2)continue;
+    var mean=(sup[0]+sup[1]+sup[2]+sup[3])/4,mn=Math.min(sup[0],sup[1],sup[2],sup[3]);
+    var sc=mean*Math.pow(Math.max(mn,.01),EP.me)*(1+EP.aw*ar);
+    if(P){var pd=0;for(m=0;m<4;m++)pd+=dist(nq[m],prior[m]);sc*=1/(1+1.2*pd/4);}
+    if(efDbg)efDbg.push({sc:+sc.toFixed(3),ar:+ar.toFixed(2),sup:sup.map(function(z){return +z.toFixed(2);}),q:nq.map(function(p){return p.x.toFixed(2)+','+p.y.toFixed(2);}).join(' ')});
+    if(sc>bestS){bestS=sc;best={q:nq,sup:sup,mean:mean,mn:mn};}}
+  var gf={F:F};
+  if(best&&best.mean>=.42&&best.mn>=.2){var cq=best.q.map(function(p){return {x:Math.min(1,Math.max(0,p.x)),y:Math.min(1,Math.max(0,p.y))};});return {q:cq,det:{gf:F},score:bestS,ok:1};}
+  return {q:null,det:{gf:F},score:bestS,ok:0};}
+/* 統一入口：先用直線法，失敗時退回取景框或舊的亮度法 */
+function detectPage(pc,prior){var r=detectDoc(pc,prior);if(r.ok)return r;
+  if(prior)return {q:prior.map(function(p){return {x:p.x,y:p.y};}),det:r.det,ok:0};
+  var o=detectQuad(pc);return {q:o.q,det:o.det||r.det,ok:0};}
+/* 書本模式：沿上下緣法線方向找最強的階梯邊界作為彎曲控制點 */
+function findCurvesG(F,q){var st=straightMids(q),w=F.w,h=F.h;
+  var cen={x:(q[0].x+q[1].x+q[2].x+q[3].x)/4*w,y:(q[0].y+q[1].y+q[2].y+q[3].y)/4*h};
+  function edge(a0,b0,ref){var a={x:a0.x*w,y:a0.y*h},b={x:b0.x*w,y:b0.y*h},dx=b.x-a.x,dy=b.y-a.y,len=Math.sqrt(dx*dx+dy*dy)||1,nx=-dy/len,ny=dx/len;
+    var mx=(a.x+b.x)/2,my=(a.y+b.y)/2;if((cen.x-mx)*nx+(cen.y-my)*ny<0){nx=-nx;ny=-ny;}
+    var D=.12*(Math.hypot((q[0].x-q[3].x)*w,(q[0].y-q[3].y)*h)+Math.hypot((q[1].x-q[2].x)*w,(q[1].y-q[2].y)*h))/2,res=[];
+    for(var k=1;k<=3;k++){var p={x:a.x+dx*k/4,y:a.y+dy*k/4},bs=0,bo=0;
+      for(var o=-D;o<=D;o+=.5){var st=efStep(F,p.x+nx*o,p.y+ny*o,nx,ny,4),v=Math.max(Math.abs(st.l),Math.abs(st.s)*.8)*(1-.25*Math.abs(o)/D);if(v>bs){bs=v;bo=o;}}
+      res.push(bs>9?{x:(p.x+nx*bo)/w,y:(p.y+ny*bo)/h}:ref[k-1]);}
+    return res;}
+  return {tm:edge(q[0],q[1],st.tm),bm:edge(q[3],q[2],st.bm)};}
+function curvesFor(det,q){if(det&&det.gf)return findCurvesG(det.gf,q);return findCurves(det,q);}
+
 
 /* ---------- 設定（記住上次使用的效果） ---------- */
 var DEF={mode:'photo',ink:.5,ev:0,temp:0,flat:.7,rescue:.4,sharp:.5,thr:.5,stain:false,a4:true,res:'hi',border:0,pdf:'small',frame:'a4p',fs:.86,auto:false,prev:true,grid:true};
@@ -625,7 +760,7 @@ function newFileId(){return 'f'+Date.now().toString(36)+Math.random().toString(3
 async function persistFile(sh){if(sh.fileId)return true;var id=newFileId(),buf;try{buf=(await blobBytes(sh.file)).buffer;}catch(e){return false;}
   var r=await idbTx(['files'],'readwrite',function(tx){tx.objectStore('files').put({buf:buf,type:sh.file.type||'image/jpeg'},id);});
   if(r){sh.fileId=id;return true;}if(!dbFail&&!quotaWarned){quotaWarned=true;flash('手機暫存空間不足，新拍的頁面不會保留，請先存成 PDF');}return false;}
-function serShot(s){return {fileId:s.fileId,orient:s.orient,nw:s.nw,nh:s.nh,q:s.q,tm:s.tm,bm:s.bm,ctm:s.ctm,cbm:s.cbm,det:s.det?{w:s.det.w,h:s.det.h,mask:s.det.mask}:null};}
+function serShot(s){return {fileId:s.fileId,orient:s.orient,nw:s.nw,nh:s.nh,q:s.q,tm:s.tm,bm:s.bm,ctm:s.ctm,cbm:s.cbm,prior:s.prior||null,det:(s.det&&s.det.mask)?{w:s.det.w,h:s.det.h,mask:s.det.mask}:null};}
 function serPage(p,i){var o={id:p.id,order:i,book:p.book,split:p.split,rot:p.rot,thumb:p.thumb,shots:p.shots.map(serShot)};PROC.forEach(function(k){o[k]=p[k];});return o;}
 function schedulePersist(){clearTimeout(persistT);persistT=setTimeout(persistMeta,500);}
 async function persistMeta(){if(dbFail)return;for(var i=0;i<S.pages.length;i++)for(var j=0;j<S.pages[i].shots.length;j++)if(!S.pages[i].shots[j].fileId)await persistFile(S.pages[i].shots[j]);
@@ -639,7 +774,7 @@ async function restorePages(){var got=await idbTx(['pages','meta'],'readonly',fu
   var pages=[];for(var i=0;i<metas.length;i++){var m=metas[i],shots=[],ok=true;
     for(var j=0;j<m.shots.length;j++){var rs=m.shots[j],fr=await idbTx(['files'],'readonly',function(tx,out){var g=tx.objectStore('files').get(rs.fileId);g.onsuccess=function(){out.f=g.result;};});
       if(!fr||!fr.f){ok=false;break;}var blob=new Blob([fr.f.buf],{type:fr.f.type}),file=blob;try{file=new File([blob],rs.fileId+'.jpg',{type:fr.f.type});}catch(e){}
-      shots.push({file:file,fileId:rs.fileId,orient:rs.orient,nw:rs.nw,nh:rs.nh,q:rs.q,tm:rs.tm,bm:rs.bm,ctm:rs.ctm,cbm:rs.cbm,det:rs.det,prev:null});}
+      shots.push({file:file,fileId:rs.fileId,orient:rs.orient,nw:rs.nw,nh:rs.nh,q:rs.q,tm:rs.tm,bm:rs.bm,ctm:rs.ctm,cbm:rs.cbm,prior:rs.prior||null,det:rs.det,prev:null});}
     if(!ok||!shots.length)continue;var p={id:m.id,shots:shots,book:!!m.book,split:!!m.split,rot:m.rot||0,thumb:m.thumb,out:[],dirty:true};PROC.forEach(function(k){p[k]=m[k]!==undefined?m[k]:S.set[k];});pages.push(p);S.seq=Math.max(S.seq,m.id);}
   if(!pages.length){render();return;}S.pages=pages;await selectPage(pages.length-1);flash('已還原上次暫存的 '+pages.length+' 頁');}
 var LIM_SOFT=60,LIM_MAX=100,storeInfo='';
@@ -661,16 +796,18 @@ function fileBase(){var t=(S.title||'').replace(/[\\\/:*?"<>|\r\n\t]+/g,'_').rep
 async function makeShot(file,opt){opt=opt||{};var o=await loadImage(file),orient=1;
   try{if(!AUTO_ORIENT&&/jpe?g/i.test(file.type||'jpg')){var hb=await readHead(file);if(hb)orient=exifOrientation(hb);}
     var w=o.img.naturalWidth,h=o.img.naturalHeight,swp=orient>=5&&orient<=8,nw=swp?h:w,nh=swp?w:h,sc=Math.min(1,PREV_LONG/Math.max(nw,nh));
-    var prev=drawOriented(o.img,orient,sc),d=detectQuad(prev),q=opt.q||d.q,cv=findCurves(d.det,q),m=straightMids(q);
-    return {file:file,orient:orient,nw:nw,nh:nh,prev:prev,q:q,det:d.det,tm:m.tm,bm:m.bm,ctm:cv.tm,cbm:cv.bm};}
+    var prev=drawOriented(o.img,orient,sc),d=detectPage(prev,opt.q||null),q=d.q,cv=curvesFor(d.det,q),m=straightMids(q);
+    return {file:file,orient:orient,nw:nw,nh:nh,prev:prev,q:q,prior:opt.q||null,det:d.det,tm:m.tm,bm:m.bm,ctm:cv.tm,cbm:cv.bm};}
   finally{freeImg(o);}}
 function thumbOf(shot){var s=160/Math.max(shot.prev.width,shot.prev.height),c=mk(Math.round(shot.prev.width*s),Math.round(shot.prev.height*s));c.getContext('2d').drawImage(shot.prev,0,0,c.width,c.height);var u=c.toDataURL('image/jpeg',.7);rel(c);return u;}
 function newPage(shot){var p={id:++S.seq,shots:[shot],book:false,split:false,rot:0,out:[],thumb:thumbOf(shot),dirty:true};PROC.forEach(function(k){p[k]=S.set[k];});return p;}
 async function ensurePrev(pg){for(var i=0;i<pg.shots.length;i++){var sh=pg.shots[i];if(sh.prev)continue;var o=await loadImage(sh.file);try{sh.prev=drawOriented(o.img,sh.orient,Math.min(1,PREV_LONG/Math.max(sh.nw,sh.nh)));}finally{freeImg(o);}}}
-function dropPrev(pg){if(!pg)return;pg.shots.forEach(function(sh){if(sh.prev){rel(sh.prev);sh.prev=null;}});}
+function dropGf(sh){if(sh.det&&sh.det.gf)sh.det=null;}
+function needDet(sh){if(!sh.det&&sh.prev)sh.det={gf:edgeField(sh.prev)};return sh.det;}
+function dropPrev(pg){if(!pg)return;pg.shots.forEach(function(sh){if(sh.prev){rel(sh.prev);sh.prev=null;}dropGf(sh);});}
 async function addFiles(files){if(!files||!files.length)return;var added=0;
   for(var i=0;i<files.length;i++){toast('讀取第 '+(i+1)+' / '+files.length+' 張',(i+.5)/files.length);await tick();
-    try{var sh=await makeShot(files[i]);S.pages.push(newPage(sh));added++;limitWarn();await persistFile(sh);if(i<files.length-1){rel(sh.prev);sh.prev=null;}}
+    try{var sh=await makeShot(files[i]);S.pages.push(newPage(sh));added++;limitWarn();await persistFile(sh);if(i<files.length-1){rel(sh.prev);sh.prev=null;dropGf(sh);}}
     catch(e){flash('有一張照片無法讀取（格式不支援或檔案太大）');}}
   if(added){await selectPage(S.pages.length-1);toast(null);}}
 async function selectPage(i){var old=curPage();if(old&&S.cur!==i)dropPrev(old);S.cur=i;S.edit=0;var pg=curPage();if(pg)await ensurePrev(pg);render();schedulePreview(10);}
@@ -765,10 +902,10 @@ $('fCam2').onchange=async function(){var f=this.files&&this.files[0],pg=curPage(
   try{var sh=await makeShot(f);if(pg.book){sh.tm=sh.ctm.slice();sh.bm=sh.cbm.slice();}pg.shots[1]=sh;S.edit=1;markDirty();render();schedulePreview(10);toast(null);flash('請確認第 2 張的四角，工具會自動對齊並補回反光處');}catch(e){flash('補拍照片無法讀取');}};
 $('bDelSecond').onclick=function(){var pg=curPage();if(!pg||pg.shots.length<2)return;rel(pg.shots[1].prev);pg.shots.length=1;S.edit=0;markDirty();render();schedulePreview(10);};
 Array.prototype.forEach.call($('shotSeg').children,function(b){b.onclick=function(){S.edit=+b.getAttribute('data-s');render();};});
-$('bAuto').onclick=function(){var sh=curShot(),pg=curPage();if(!sh)return;var d=detectQuad(sh.prev),cv=findCurves(d.det,d.q);sh.q=d.q;sh.det=d.det;sh.ctm=cv.tm;sh.cbm=cv.bm;if(pg.book){sh.tm=cv.tm.slice();sh.bm=cv.bm.slice();}else{var m=straightMids(d.q);sh.tm=m.tm;sh.bm=m.bm;}markDirty();drawEditor();schedulePreview(10);if(!d.det)flash('找不到明顯的紙張邊緣，請手動拖曳四角');};
+$('bAuto').onclick=function(){var sh=curShot(),pg=curPage();if(!sh)return;var d=detectPage(sh.prev,sh.prior||null),cv=curvesFor(d.det,d.q);sh.q=d.q;sh.det=d.det;sh.ctm=cv.tm;sh.cbm=cv.bm;if(pg.book){sh.tm=cv.tm.slice();sh.bm=cv.bm.slice();}else{var m=straightMids(d.q);sh.tm=m.tm;sh.bm=m.bm;}markDirty();drawEditor();schedulePreview(10);if(!d.det)flash('找不到明顯的紙張邊緣，請手動拖曳四角');};
 $('bFull').onclick=function(){var sh=curShot();if(!sh)return;sh.q=[{x:0,y:0},{x:1,y:0},{x:1,y:1},{x:0,y:1}];var m=straightMids(sh.q);sh.tm=m.tm;sh.bm=m.bm;markDirty();drawEditor();schedulePreview(10);};
 $('bRot').onclick=function(){var pg=curPage();if(pg){pg.rot=(pg.rot+1)%4;markDirty();schedulePreview(10);}};
-$('cBook').onchange=function(){var pg=curPage();if(!pg)return;pg.book=this.checked;pg.shots.forEach(function(sh){if(pg.book){var cv=findCurves(sh.det,sh.q);sh.tm=cv.tm;sh.bm=cv.bm;}else{var m=straightMids(sh.q);sh.tm=m.tm;sh.bm=m.bm;}});if(!pg.book)pg.split=false;markDirty();render();schedulePreview(10);};
+$('cBook').onchange=function(){var pg=curPage();if(!pg)return;pg.book=this.checked;pg.shots.forEach(function(sh){if(pg.book){var cv=curvesFor(needDet(sh),sh.q);sh.tm=cv.tm;sh.bm=cv.bm;}else{var m=straightMids(sh.q);sh.tm=m.tm;sh.bm=m.bm;}});if(!pg.book)pg.split=false;markDirty();render();schedulePreview(10);};
 $('cSplit').onchange=function(){var pg=curPage();if(pg){pg.split=this.checked;markDirty();render();schedulePreview(10);}};
 function movePage(d){var i=S.cur,j=i+d;if(!curPage()||j<0||j>=S.pages.length)return;var t=S.pages[i];S.pages[i]=S.pages[j];S.pages[j]=t;S.cur=j;render();}
 $('bMoveL').onclick=function(){movePage(-1);};$('bMoveR').onclick=function(){movePage(1);};
@@ -800,14 +937,16 @@ function camSetUI(){Array.prototype.forEach.call($('camModes').children,function
 function addOri(){if(cam.oriOn)return;cam.oriOn=true;window.addEventListener('deviceorientation',function(e){if(e.beta===null||e.beta===undefined)return;cam.level={b:e.beta,g:e.gamma||0};});}
 function requestOri(){try{if(window.DeviceOrientationEvent&&typeof window.DeviceOrientationEvent.requestPermission==='function'){window.DeviceOrientationEvent.requestPermission().then(function(r){if(r==='granted')addOri();}).catch(function(){});}else if(window.DeviceOrientationEvent)addOri();}catch(e){}}
 function camMsg(html){var m=$('camMsg');if(!html){m.className='hide';m.innerHTML='';return;}m.className='';m.innerHTML=html;var fb=$('camFallback');if(fb)fb.onclick=function(){$('fCam').click();};}
-async function openCam(){requestOri();$('cam').className='cam';document.body.style.overflow='hidden';cam.on=true;camSetUI();updCount();camMsg('<p>啟動相機中…</p>');
+function fitCam(){var c=$('cam');if(!c)return;var vv=window.visualViewport,hh=vv?vv.height:window.innerHeight;c.style.height=Math.round(hh)+'px';}
+window.addEventListener('resize',fitCam);window.addEventListener('orientationchange',function(){setTimeout(fitCam,300);});if(window.visualViewport)window.visualViewport.addEventListener('resize',fitCam);
+async function openCam(){requestOri();$('cam').className='cam';fitCam();document.body.style.overflow='hidden';cam.on=true;camSetUI();updCount();camMsg('<p>啟動相機中…</p>');
   if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia)){camFail('這個瀏覽器或環境不允許網頁直接使用相機。');return;}
   try{var st=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:4032},height:{ideal:3024}}});
     if(!cam.on){st.getTracks().forEach(function(t){t.stop();});return;}
     cam.stream=st;vid.srcObject=st;await new Promise(function(res){if(vid.readyState>=1)res();else vid.onloadedmetadata=function(){res();};setTimeout(res,3000);});
     try{await vid.play();}catch(e){}
     cam.vw=vid.videoWidth;cam.vh=vid.videoHeight;if(!cam.vw){camFail('相機沒有畫面。');return;}
-    $('camRes').textContent='取景解析度 '+cam.vw+' × '+cam.vh+'（約 '+(cam.vw*cam.vh/1e6).toFixed(1)+' 百萬像素）。需要更高畫質請用「系統相機」。';
+    $('chRes').textContent=cam.vw+'×'+cam.vh;$('camRes').textContent='取景解析度 '+cam.vw+' × '+cam.vh+'（約 '+(cam.vw*cam.vh/1e6).toFixed(1)+' 百萬像素）。需要更高畫質請用「系統相機」。';
     camMsg(null);cam.maxSharp=0;cam.good=0;cam.last=null;drawOv();camTick();}
   catch(e){var nm=e&&e.name;camFail(nm==='NotAllowedError'||nm==='SecurityError'?'相機權限被拒絕，或這個頁面不允許使用相機。':'無法開啟相機（'+(nm||'未知原因')+'）。');}}
 function camFail(msg){var esc=String(msg).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});
@@ -857,7 +996,7 @@ function updCount(){var n=S.pages.length;$('camCount').textContent=String(n);$('
 async function capture(){if(cam.busy||!cam.stream||!cam.vw)return;cam.busy=true;var fl=$('flash');fl.style.opacity='.85';setTimeout(function(){fl.style.opacity='0';},90);
   try{var c=mk(cam.vw,cam.vh);c.getContext('2d').drawImage(vid,0,0,cam.vw,cam.vh);var b=await canvasBlob(c,'image/jpeg',.95);rel(c);var f=b;try{f=new File([b],'cam_'+Date.now()+'.jpg',{type:'image/jpeg'});}catch(e){}
     var gn=guideNorm(),q=[{x:gn.x0,y:gn.y0},{x:gn.x1,y:gn.y0},{x:gn.x1,y:gn.y1},{x:gn.x0,y:gn.y1}];
-    var sh=await makeShot(f,{q:q}),np=newPage(sh);rel(sh.prev);sh.prev=null;S.pages.push(np);S.cur=S.pages.length-1;updCount();limitWarn();await persistFile(sh);schedulePersist();flash('已拍第 '+S.pages.length+' 頁');}
+    var sh=await makeShot(f,{q:q}),np=newPage(sh);rel(sh.prev);sh.prev=null;dropGf(sh);S.pages.push(np);S.cur=S.pages.length-1;updCount();limitWarn();await persistFile(sh);schedulePersist();flash('已拍第 '+S.pages.length+' 頁');}
   catch(e){flash('拍照失敗：'+(e&&e.message||''));}cam.busy=false;}
 $('shutter').onclick=function(){capture();};$('camClose').onclick=function(){closeCam(false);};$('camThumb').onclick=function(){closeCam(false);};
 $('camSet').onclick=function(){var d=$('camDrawer');d.className=d.className.indexOf('hide')>=0?'drawer':'drawer hide';};
@@ -871,7 +1010,7 @@ function hookCaps(tries){if(!(window.claude&&typeof window.claude.use==='functio
   window.claude.use('downloads').then(function(d){S.dl=d||null;renderOuts();}).catch(function(){});}
 detectAutoOrient().then(function(v){AUTO_ORIENT=v;});
 hookCaps(0);render();restorePages();
-window.__scan={clearAll:clearAll,persistMeta:persistMeta,restorePages:restorePages,S:S,cam:cam,makeSample:makeSample,addFiles:addFiles,processFull:processFull,buildPDF:buildPDF,pdfImage:pdfImage,PDFQ:PDFQ,canvasBlob:canvasBlob,blobBytes:blobBytes,openCam:openCam,capture:capture,closeCam:closeCam,guideNorm:guideNorm,photoLook:photoLook,bgEstimate:bgEstimate,normalize:normalize,enhance:enhance,getAuto:function(){return AUTO_ORIENT;}};
+window.__scan={efSet:efSet,efDebug:efDebug,efDebugGet:efDebugGet,detectDoc:detectDoc,detectPage:detectPage,detectQuad:detectQuad,edgeField:edgeField,findCurvesG:findCurvesG,clearAll:clearAll,persistMeta:persistMeta,restorePages:restorePages,S:S,cam:cam,makeSample:makeSample,addFiles:addFiles,processFull:processFull,buildPDF:buildPDF,pdfImage:pdfImage,PDFQ:PDFQ,canvasBlob:canvasBlob,blobBytes:blobBytes,openCam:openCam,capture:capture,closeCam:closeCam,guideNorm:guideNorm,photoLook:photoLook,bgEstimate:bgEstimate,normalize:normalize,enhance:enhance,getAuto:function(){return AUTO_ORIENT;}};
 })();
 </script>
 </body>
